@@ -1,0 +1,415 @@
+import cv2
+import mediapipe as mp
+import numpy as np
+
+# Initialize MediaPipe Hands, Face Mesh, and Pose
+mp_hands = mp.solutions.hands
+mp_face_mesh = mp.solutions.face_mesh
+mp_pose = mp.solutions.pose
+mp_drawing = mp.solutions.drawing_utils
+
+# Configure MediaPipe modules with try-except for initialization errors
+try:
+    hands = mp_hands.Hands(max_num_hands=2, min_detection_confidence=0.7, min_tracking_confidence=0.7)
+    face_mesh = mp_face_mesh.FaceMesh(max_num_faces=1, min_detection_confidence=0.7, min_tracking_confidence=0.7)
+    pose = mp_pose.Pose(min_detection_confidence=0.7, min_tracking_confidence=0.7)
+except Exception as e:
+    print(f"Error initializing MediaPipe: {e}")
+    exit()
+
+# Start webcam
+cap = cv2.VideoCapture(0)
+if not cap.isOpened():
+    print("Error: Could not open webcam. Check if it's connected or try a different index (e.g., 1).")
+    exit()
+
+# Get frame dimensions
+ret, frame = cap.read()
+if not ret:
+    print("Error: Failed to capture frame. Exiting.")
+    cap.release()
+    exit()
+height, width = frame.shape[:2]
+
+# Smoothing parameters
+alpha = 0.5  # EMA smoothing factor (0.0-1.0; lower = smoother, higher = more responsive)
+persistence_frames = 5  # Frames to persist if not detected
+
+# Store smoothed landmarks and persistence counters
+smoothed_landmarks = {
+    'face': None,
+    'left_hand': None,
+    'right_hand': None,
+    'pose': None
+}
+persistence_counters = {
+    'face': 0,
+    'left_hand': 0,
+    'right_hand': 0,
+    'pose': 0
+}
+
+# Store fixed relative dot positions for outlines
+dot_positions = {
+    'head': None,
+    'left_hand': None,
+    'right_hand': None,
+    'left_arm': None,
+    'right_arm': None,
+    'torso': None
+}
+
+# Function to generate points along a contour (interpolate between points)
+def generate_outline_dots(points, num_dots):
+    try:
+        if len(points) < 2:
+            return []
+        dots = []
+        total_length = 0
+        segments = []
+        for i in range(len(points)):
+            p1 = points[i]
+            p2 = points[(i + 1) % len(points)]
+            length = np.sqrt((p2[0] - p1[0])**2 + (p2[1] - p1[1])**2)
+            segments.append(length)
+            total_length += length
+        if total_length == 0:
+            return []
+        dots_per_segment = [int(num_dots * length / total_length) for length in segments]
+        for i in range(len(points)):
+            p1 = points[i]
+            p2 = points[(i + 1) % len(points)]
+            n_dots = max(1, dots_per_segment[i])
+            for t in np.linspace(0, 1, n_dots, endpoint=False):
+                x = p1[0] + t * (p2[0] - p1[0])
+                y = p1[1] + t * (p2[1] - p1[1])
+                x_min = min(p[0] for p in points)
+                x_max = max(p[0] for p in points)
+                y_min = min(p[1] for p in points)
+                y_max = max(p[1] for p in points)
+                if x_max > x_min and y_max > y_min:
+                    rel_x = (x - x_min) / (x_max - x_min)
+                    rel_y = (y - y_min) / (y_max - y_min)
+                    dots.append((rel_x, rel_y))
+        return dots
+    except Exception as e:
+        print(f"Error generating outline dots: {e}")
+        return []
+
+# Function to smooth landmarks using EMA
+def smooth_landmarks(current_landmarks, key):
+    global smoothed_landmarks
+    if smoothed_landmarks[key] is None:
+        smoothed_landmarks[key] = current_landmarks
+    else:
+        for i in range(len(current_landmarks.landmark)):
+            cl = current_landmarks.landmark[i]
+            sl = smoothed_landmarks[key].landmark[i]
+            sl.x = alpha * cl.x + (1 - alpha) * sl.x
+            sl.y = alpha * cl.y + (1 - alpha) * sl.y
+            sl.z = alpha * cl.z + (1 - alpha) * sl.z if hasattr(cl, 'z') else sl.z
+            if hasattr(cl, 'visibility'):
+                sl.visibility = alpha * cl.visibility + (1 - alpha) * sl.visibility
+    return smoothed_landmarks[key]
+
+# Function to create a face-shaped mask
+def create_face_mask(frame, landmarks):
+    try:
+        mask = np.zeros((frame.shape[0], frame.shape[1]), dtype=np.uint8)
+        face_points = [
+            10, 338, 297, 332, 284, 251, 389, 356, 454, 323, 361, 288,
+            397, 365, 379, 378, 400, 377, 152, 148, 176, 149, 150, 136,
+            172, 58, 132, 93, 234, 127, 162, 21, 54, 103, 67, 109
+        ]
+        points = np.array([(int(landmarks.landmark[i].x * frame.shape[1]), int(landmarks.landmark[i].y * frame.shape[0]))
+                          for i in face_points])
+        cv2.fillConvexPoly(mask, points, 255)
+        return mask
+    except Exception as e:
+        print(f"Error creating face mask: {e}")
+        return None
+
+# Function to create an eye mask for stronger blur
+def create_eye_mask(frame, landmarks):
+    try:
+        eye_mask = np.zeros((frame.shape[0], frame.shape[1]), dtype=np.uint8)
+        left_eye_points = [33, 160, 158, 133, 153, 144]
+        right_eye_points = [362, 385, 387, 263, 373, 380]
+        for eye_points in [left_eye_points, right_eye_points]:
+            points = np.array([(int(landmarks.landmark[i].x * frame.shape[1]), int(landmarks.landmark[i].y * frame.shape[0]))
+                              for i in eye_points])
+            cv2.fillConvexPoly(eye_mask, points, 255)
+        return eye_mask
+    except Exception as e:
+        print(f"Error creating eye mask: {e}")
+        return None
+
+# Function to apply blur with a mask
+def apply_mask_blur(frame, mask, blur_intensity=99):
+    try:
+        blur_intensity = blur_intensity if blur_intensity % 2 == 1 else blur_intensity + 1
+        blurred = cv2.GaussianBlur(frame, (blur_intensity, blur_intensity), 30)
+        return np.where(mask[:, :, None] == 255, blurred, frame)
+    except Exception as e:
+        print(f"Error applying blur: {e}")
+        return frame
+
+# Function to draw bounding box around face and return coordinates
+def draw_face_bounding_box(frame, landmarks):
+    try:
+        x_coords = [landmarks.landmark[i].x * frame.shape[1] for i in range(len(landmarks.landmark))]
+        y_coords = [landmarks.landmark[i].y * frame.shape[0] for i in range(len(landmarks.landmark))]
+        x_min, x_max = int(min(x_coords)), int(max(x_coords))
+        y_min, y_max = int(min(y_coords)), int(max(y_coords))
+        padding = 20
+        x_min = max(0, x_min - padding)
+        x_max = min(frame.shape[1], x_max + padding)
+        y_min = max(0, y_min - padding)
+        y_max = min(frame.shape[0], y_max + padding)
+        cv2.rectangle(frame, (x_min, y_min), (x_max, y_max), (0, 255, 0), 2)
+        return x_min, x_max, y_min, y_max
+    except Exception as e:
+        print(f"Error drawing face bounding box: {e}")
+        return None, None, None, None
+
+# Function to draw outline dots around body parts using smoothed landmarks
+def draw_body_dots(frame, pose_landmarks, hand_landmarks_list, face_landmarks):
+    global dot_positions, smoothed_landmarks, persistence_counters
+    try:
+        # Head outline dots
+        use_persisted = False
+        smoothed_face = None
+        if face_landmarks:
+            persistence_counters['face'] = persistence_frames
+            smoothed_face = smooth_landmarks(face_landmarks, 'face')
+        else:
+            if persistence_counters['face'] > 0:
+                persistence_counters['face'] -= 1
+            if persistence_counters['face'] > 0 and smoothed_landmarks['face']:
+                smoothed_face = smoothed_landmarks['face']
+                use_persisted = True
+        if smoothed_face:
+            face_points = [
+                10, 338, 297, 332, 284, 251, 389, 356, 454, 323, 361, 288,
+                397, 365, 379, 378, 400, 377, 152, 148, 176, 149, 150, 136,
+                172, 58, 132, 93, 234, 127, 162, 21, 54, 103, 67, 109
+            ]
+            points = [(smoothed_face.landmark[i].x * frame.shape[1], smoothed_face.landmark[i].y * frame.shape[0])
+                      for i in face_points]
+            x_min = min(x for x, _ in points)
+            x_max = max(x for x, _ in points)
+            y_min = min(y for _, y in points)
+            y_max = max(y for _, y in points)
+            if dot_positions['head'] is None and not use_persisted:
+                dot_positions['head'] = generate_outline_dots(points, 20)
+            if dot_positions['head']:
+                for rel_x, rel_y in dot_positions['head']:
+                    x = int(x_min + rel_x * (x_max - x_min))
+                    y = int(y_min + rel_y * (y_max - y_min))
+                    cv2.circle(frame, (x, y), 3, (0, 255, 255), -1)  # Yellow dots
+
+        # Hand outline dots
+        detected_hands = {'left_hand': None, 'right_hand': None}
+        for hand_landmarks in hand_landmarks_list:
+            hand_key = 'left_hand' if hand_landmarks.landmark[8].x < 0.5 else 'right_hand'
+            persistence_counters[hand_key] = persistence_frames
+            smoothed_hand = smooth_landmarks(hand_landmarks, hand_key)
+            detected_hands[hand_key] = smoothed_hand
+        for hand_key in ['left_hand', 'right_hand']:
+            use_persisted = False
+            smoothed_hand = detected_hands[hand_key]
+            if smoothed_hand is None:
+                if persistence_counters[hand_key] > 0:
+                    persistence_counters[hand_key] -= 1
+                if persistence_counters[hand_key] > 0 and smoothed_landmarks[hand_key]:
+                    smoothed_hand = smoothed_landmarks[hand_key]
+                    use_persisted = True
+            if smoothed_hand:
+                hand_points = [(lm.x * frame.shape[1], lm.y * frame.shape[0]) for lm in smoothed_hand.landmark]
+                x_min = min(x for x, _ in hand_points)
+                x_max = max(x for x, _ in hand_points)
+                y_min = min(y for _, y in hand_points)
+                y_max = max(y for _, y in hand_points)
+                if dot_positions[hand_key] is None and not use_persisted:
+                    hull = cv2.convexHull(np.array(hand_points, dtype=np.float32))
+                    hull_points = [(float(p[0][0]), float(p[0][1])) for p in hull]
+                    dot_positions[hand_key] = generate_outline_dots(hull_points, 15)
+                if dot_positions[hand_key]:
+                    for lm in smoothed_hand.landmark:
+                        x = int(lm.x * frame.shape[1])
+                        y = int(lm.y * frame.shape[0])
+                        cv2.circle(frame, (x, y), 5, (255, 0, 0), -1)  # Blue landmark dots
+                    for rel_x, rel_y in dot_positions[hand_key]:
+                        x = int(x_min + rel_x * (x_max - x_min))
+                        y = int(y_min + rel_y * (y_max - y_min))
+                        cv2.circle(frame, (x, y), 3, (0, 0, 255), -1)  # Red outline dots
+
+        # Pose (arms and torso) outline dots
+        smoothed_pose = None
+        if pose_landmarks:
+            persistence_counters['pose'] = persistence_frames
+            smoothed_pose = smooth_landmarks(pose_landmarks, 'pose')
+        else:
+            if persistence_counters['pose'] > 0:
+                persistence_counters['pose'] -= 1
+            if persistence_counters['pose'] > 0 and smoothed_landmarks['pose']:
+                smoothed_pose = smoothed_landmarks['pose']
+                use_persisted = True
+        if smoothed_pose:
+            # Left arm
+            left_arm_points = [11, 13, 15]
+            if all(smoothed_pose.landmark[i].visibility > 0.5 for i in left_arm_points):
+                points = [(smoothed_pose.landmark[i].x * frame.shape[1], smoothed_pose.landmark[i].y * frame.shape[0])
+                          for i in left_arm_points]
+                x_min = min(x for x, _ in points)
+                x_max = max(x for x, _ in points)
+                y_min = min(y for _, y in points)
+                y_max = max(y for _, y in points)
+                if dot_positions['left_arm'] is None and not use_persisted:
+                    hull = cv2.convexHull(np.array(points, dtype=np.float32))
+                    hull_points = [(float(p[0][0]), float(p[0][1])) for p in hull]
+                    dot_positions['left_arm'] = generate_outline_dots(hull_points, 10)
+                if dot_positions['left_arm']:
+                    for rel_x, rel_y in dot_positions['left_arm']:
+                        x = int(x_min + rel_x * (x_max - x_min))
+                        y = int(y_min + rel_y * (y_max - y_min))
+                        cv2.circle(frame, (x, y), 3, (255, 255, 0), -1)  # Cyan dots
+
+            # Right arm
+            right_arm_points = [12, 14, 16]
+            if all(smoothed_pose.landmark[i].visibility > 0.5 for i in right_arm_points):
+                points = [(smoothed_pose.landmark[i].x * frame.shape[1], smoothed_pose.landmark[i].y * frame.shape[0])
+                          for i in right_arm_points]
+                x_min = min(x for x, _ in points)
+                x_max = max(x for x, _ in points)
+                y_min = min(y for _, y in points)
+                y_max = max(y for _, y in points)
+                if dot_positions['right_arm'] is None and not use_persisted:
+                    hull = cv2.convexHull(np.array(points, dtype=np.float32))
+                    hull_points = [(float(p[0][0]), float(p[0][1])) for p in hull]
+                    dot_positions['right_arm'] = generate_outline_dots(hull_points, 10)
+                if dot_positions['right_arm']:
+                    for rel_x, rel_y in dot_positions['right_arm']:
+                        x = int(x_min + rel_x * (x_max - x_min))
+                        y = int(y_min + rel_y * (y_max - y_min))
+                        cv2.circle(frame, (x, y), 3, (255, 255, 0), -1)  # Cyan dots
+
+            # Torso
+            torso_points = [11, 12, 23, 24]
+            if all(smoothed_pose.landmark[i].visibility > 0.5 for i in torso_points):
+                points = [(smoothed_pose.landmark[i].x * frame.shape[1], smoothed_pose.landmark[i].y * frame.shape[0])
+                          for i in torso_points]
+                x_min = min(x for x, _ in points)
+                x_max = max(x for x, _ in points)
+                y_min = min(y for _, y in points)
+                y_max = max(y for _, y in points)
+                if dot_positions['torso'] is None and not use_persisted:
+                    hull = cv2.convexHull(np.array(points, dtype=np.float32))
+                    hull_points = [(float(p[0][0]), float(p[0][1])) for p in hull]
+                    dot_positions['torso'] = generate_outline_dots(hull_points, 20)
+                if dot_positions['torso']:
+                    for rel_x, rel_y in dot_positions['torso']:
+                        x = int(x_min + rel_x * (x_max - x_min))
+                        y = int(y_min + rel_y * (y_max - y_min))
+                        cv2.circle(frame, (x, y), 3, (0, 255, 0), -1)  # Green dots
+    except Exception as e:
+        print(f"Error drawing body dots: {e}")
+
+# Main loop
+blur_enabled = False
+zoom_enabled = False
+try:
+    while True:
+        ret, frame = cap.read()
+        if not ret:
+            print("Error: Failed to capture frame.")
+            break
+
+        # Flip frame for mirror effect
+        frame = cv2.flip(frame, 1)
+
+        # Convert to RGB for MediaPipe
+        rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+
+        # Process hand, face, and pose
+        hand_results = hands.process(rgb_frame)
+        face_results = face_mesh.process(rgb_frame)
+        pose_results = pose.process(rgb_frame)
+
+        # Initialize variables for zoom
+        display_frame = frame.copy()
+        head_box = None
+
+        # Draw face bounding box and get coordinates for zoom
+        if face_results.multi_face_landmarks:
+            for face_landmarks in face_results.multi_face_landmarks:
+                head_box = draw_face_bounding_box(display_frame, face_landmarks)
+
+        # Zoom in on head if enabled
+        if zoom_enabled and head_box:
+            x_min, x_max, y_min, y_max = head_box
+            x_min = max(0, x_min)
+            x_max = min(frame.shape[1], x_max)
+            y_min = max(0, y_min)
+            y_max = min(frame.shape[0], y_max)
+            if x_max > x_min and y_max > y_min:
+                cropped = frame[y_min:y_max, x_min:x_max]
+                display_frame = cv2.resize(cropped, (width, height))
+                rgb_cropped = cv2.cvtColor(display_frame, cv2.COLOR_BGR2RGB)
+                face_results = face_mesh.process(rgb_cropped)
+
+        # Draw body outline dots
+        hand_landmarks_list = hand_results.multi_hand_landmarks if hand_results.multi_hand_landmarks else []
+        face_landmarks = face_results.multi_face_landmarks[0] if face_results.multi_face_landmarks else None
+        pose_landmarks = pose_results.pose_landmarks if pose_results.pose_landmarks else None
+        draw_body_dots(display_frame, pose_landmarks, hand_landmarks_list, face_landmarks)
+
+        # Apply blur if enabled
+        if blur_enabled and face_results.multi_face_landmarks:
+            for face_landmarks in face_results.multi_face_landmarks:
+                face_mask = create_face_mask(display_frame, face_landmarks)
+                eye_mask = create_eye_mask(display_frame, face_landmarks)
+                if face_mask is not None:
+                    display_frame = apply_mask_blur(display_frame, face_mask, blur_intensity=79)
+                if eye_mask is not None:
+                    display_frame = apply_mask_blur(display_frame, eye_mask, blur_intensity=99)
+                cv2.putText(display_frame, "Face Blurred!", (50, 50), cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 255, 0), 2)
+
+        # Display blur and zoom status
+        status_text = f"Blur: {'ON' if blur_enabled else 'OFF'}, Zoom: {'ON' if zoom_enabled else 'OFF'}"
+        cv2.putText(display_frame, status_text, (50, 80), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 255), 2)
+
+        # Display the frame
+        cv2.imshow('Webcam Face Blur', display_frame)
+
+        # Check for 'p' to toggle blur, 'z' to toggle zoom, 'q' to quit
+        key = cv2.waitKey(1) & 0xFF
+        if key == ord('p'):
+            blur_enabled = not blur_enabled
+        elif key == ord('z'):
+            zoom_enabled = not zoom_enabled
+            if not zoom_enabled:
+                smoothed_landmarks['face'] = None
+                dot_positions['head'] = None
+            else:
+                smoothed_landmarks['left_hand'] = None
+                smoothed_landmarks['right_hand'] = None
+                smoothed_landmarks['pose'] = None
+                dot_positions['left_hand'] = None
+                dot_positions['right_hand'] = None
+                dot_positions['left_arm'] = None
+                dot_positions['right_arm'] = None
+                dot_positions['torso'] = None
+        elif key == ord('q'):
+            break
+except KeyboardInterrupt:
+    print("Program interrupted by user.")
+except Exception as e:
+    print(f"An unexpected error occurred: {e}")
+
+# Clean up
+cap.release()
+cv2.destroyAllWindows()
+hands.close()
+face_mesh.close()
+pose.close()
